@@ -40,3 +40,10 @@ mixer_font_name = ""
 other_font_color = "#FFFFFF"
 other_font_size = 14
 other_font_name = ""
+
+[audio]
+# wpctl is the original backend; pulse is optional; mock requires no audio server.
+backend = "wpctl"
+
+[customization]
+theme = "dark"
