@@ -1,0 +1,8 @@
+profile = "python"
+
+[repository]
+default_branch = "master"
+has_wiki = true
+
+[branches]
+required = ["master"]
