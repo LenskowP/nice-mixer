@@ -294,3 +294,23 @@ bool PipeWireBackend::createVirtualSink(const QString &name, QString &error)
 {
     return virtualSinks_->create(name, error);
 }
+
+std::optional<QVector<PlaybackSink>> PipeWireBackend::playbackSinks(QString &error)
+{
+    return virtualSinks_->playbackSinks(error);
+}
+
+bool PipeWireBackend::connectOutput(const QString &source, const PlaybackSink &destination, QString &error)
+{
+    return virtualSinks_->connectOutput(source, destination, error);
+}
+
+bool PipeWireBackend::disconnectOutput(const QString &source, QString &error)
+{
+    return virtualSinks_->disconnectOutput(source, error);
+}
+
+std::optional<QString> PipeWireBackend::outputRoute(const QString &source, QString &error)
+{
+    return virtualSinks_->outputRoute(source, error);
+}

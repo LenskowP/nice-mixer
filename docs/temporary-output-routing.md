@@ -1,8 +1,9 @@
-# Temporary virtual-sink output routing: proposed design
+# Temporary virtual-sink output routing
 
-Status: routing is not implemented. A read-only native graph snapshot and
-visible-cycle evaluator now exist as development foundations; they are not yet
-shown in the UI and do not establish that a live route is safe.
+Status: initial Linux implementation. The revised design was approved on
+2 January 2027: safeguards reduce risk, rather than guarantee the absence of
+feedback. The app implements explicit stereo output connections for temporary
+sinks it owns. No live hardware route was created during development testing.
 
 ## Scope
 
@@ -23,7 +24,9 @@ No graph-only check can rule out acoustic feedback or unreported internal paths.
 - Discover playback sinks through native PipeWire APIs on the backend worker;
   display a descriptive label and node name, without persisting transient IDs.
   Reject ambiguous names, disappeared nodes, and endpoints that cannot be
-  identified unambiguously at the time of connection.
+  identified unambiguously at the time of connection. Carry the selected
+  output's session-local object serial from discovery to connection and reject
+  a same-named replacement; require refresh and a new explicit selection.
 - Offer connect and disconnect controls only for virtual sinks owned by this
   application instance. Never remove links owned by another client. Show
   pending, connected, disconnected and error states separately; do not report
@@ -46,51 +49,81 @@ No graph-only check can rule out acoustic feedback or unreported internal paths.
 
 Reject a route to the same node. Before creating links, inspect the current
 graph and reject any route that would create a known cycle, including existing
-links through other nodes. This check is necessarily conservative: if graph
-visibility or node processing paths are insufficient to establish safety,
-reject the route rather than assume it is safe. PipeWire or other clients may
-change the graph concurrently, and external acoustic loops remain possible;
-the UI warning is still required. Exact graph-check implementation and its
-limitations must be reviewed before enabling live routing.
+links through other nodes. This check is conservative over the client-visible graph: reject known cycles,
+missing or ambiguous endpoints, unresolved visible links, and unavailable or
+incompatible ports. Absence of a visible cycle is not proof that a route is safe.
+The user must explicitly choose an output and click Connect output after seeing
+the warning that audio may become audible and physical/software feedback is
+possible. Never connect or reconnect automatically.
 
-Creating two channel links is not an atomic operation: one channel may become
-audible before the other succeeds. If either creation, negotiation, validation
-or confirmation fails, remove all links created for that attempt and report
-failure. Distinguish an unknown outcome (for example, timeout or lost server)
-from a confirmed disconnect. Do not remove pre-existing links to recover.
-If the graph changes while connecting, revalidate and roll back when safe
-operation cannot be confirmed.
+Creating two channel links is not atomic: one channel may become audible before
+the other succeeds. If creation, negotiation, validation or confirmation fails,
+release all owned link proxies from that attempt and report failure. Distinguish
+unconfirmed disconnection (timeout, lost server, or link still visible) from a
+confirmed disconnect. Do not remove existing links owned by others. Block
+reconnection while a prior teardown is unconfirmed.
 
-### Graph-check review: unresolved blocker
+The same native client collects the visible registry graph, maps FL/FR monitor
+ports to FL/FR input ports, and retains ownership of non-lingering link proxies.
+It validates endpoint identity (object serial), link identities and negotiated
+states after creation. The existing serialized round-robin background scheduler
+checks active or unconfirmed routes; it rolls back when a link or endpoint is
+lost or a visible cycle appears. Detection can be delayed by busy operations or
+multiple channels, and is not a real-time feedback protection system.
 
-A conservative candidate check would treat every node as potentially connecting
-any of its input ports to any of its output ports. Starting at the selected
-destination, it would traverse every visible directed link and reject the route
-if the temporary sink is reachable. It would also reject missing endpoints,
-unresolved ports and an incomplete snapshot, then repeat validation after link
-creation. The check must treat unknown node behavior as connected, not as an
-absence of internal routing.
+### Review findings and approved decision
 
-The implementation snapshots nodes and links visible to its PipeWire client,
-then the pure evaluator detects cycles in that visible graph. A synchronized
-registry snapshot does not prove that the client can see every link or internal
-path, and other clients can alter the graph immediately after the snapshot.
-Therefore `NoVisibleCycle` is diagnostic only and must not be used as approval
-to create a route. Acoustic feedback is also outside the PipeWire graph. Do not
-enable routing until the required visibility guarantees and acceptable behavior
-under concurrent graph changes are reviewed, or the fail-closed safety
-requirement is explicitly revised. Isolated tests can validate snapshot
-collection and traversal, but cannot prove complete visibility in a user's
-session.
+The following are API-level observations, not a proof about a particular
+session's configuration:
+
+- PipeWire's [registry documentation](https://docs.pipewire.org/group__pw__registry.html)
+  describes `pw_core_sync()` as marking the end of the initial registry event
+  burst. The [core documentation](https://docs.pipewire.org/group__pw__core.html)
+  describes it as an ordering barrier for earlier methods and resulting events,
+  not as a graph lock or an atomic check-and-create operation.
+- [PipeWire access control](https://docs.pipewire.org/page_access.html) makes
+  registry visibility dependent on per-client object permissions, which the
+  session manager can change. WirePlumber's
+  [access configuration](https://pipewire.pages.freedesktop.org/wireplumber/daemon/configuration/access.html)
+  describes per-object and dynamic rules. A successful registry roundtrip, a
+  visible endpoint, or permission to create a link does not establish that all
+  potentially relevant links and nodes are visible. Current upstream
+  documentation describes mechanisms, not a guarantee for every deployed
+  PipeWire/WirePlumber version and policy.
+- In the current implementation, `RoutingGraph::complete` means the initial
+  client-visible snapshot finished without a detected issue. The snapshot is
+  copied under the PipeWire thread-loop lock, which protects local collection;
+  it does not prevent server-side or other clients' graph changes. The
+  evaluator models visible node-to-node links conservatively, but neither
+  hidden links nor external or unreported internal paths can be inferred from
+  an empty result.
+
+For example, another client could add a return path after our check but before
+or after the proposed links become active. Rechecking or monitoring the graph
+can detect some changes and support rollback, but cannot eliminate that window:
+audio might already have flowed, and a hidden path may never be reported.
+Rollback also cannot promise a confirmed disconnect after a server loss or
+timeout. A second channel link is not an atomic commit of the first.
+
+**Approved decision:** retain practical risk-reduction controls instead of
+requiring an impossible-to-establish universal fail-closed guarantee. No
+override is provided for an indeterminate visible graph. Absolute graph
+visibility, acoustic isolation, and race-free operation are not claimed.
+Do not alter host permissions or session manager configuration to obtain
+visibility as part of normal operation or automated tests.
 
 ## Verification plan
 
 - Fake-backend UI tests cover explicit user actions, error reporting, pending
   state, unsupported platforms and close behavior.
-- Extend the existing private PipeWire harness with null sinks only and no
-  hardware monitoring. Verify stereo channel mapping, actual link state and
-  audio flow, disconnect, ownership, teardown, destination removal, duplicate
-  names, unavailable ports and rollback on partial failure.
+- Private PipeWire harness tests use null sinks only and no hardware monitoring.
+  The routing regression checks explicit selection, ownership, stereo link
+  creation, synthetic stereo sample playback and capture, disconnect, lifecycle,
+  self/return-cycle rejection, duplicate names, missing and replaced targets, loss of one
+  channel link and destination removal. The remaining link is rolled back
+  when status is checked.
+- Partial creation failure and server loss must remain error/unknown outcomes;
+  these failure modes are not exhaustively simulated by the current tests.
 - Verify pre-existing links are untouched and cycle attempts are rejected.
   Never substitute the live user session for the isolated harness.
 - Any manual test that creates a live route requires separate approval, a

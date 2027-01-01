@@ -10,7 +10,8 @@ routing, and effects across Linux, Windows, and macOS.
 The C++/Qt application is an initial translation of the original mixer, not yet
 a cross-platform audio engine. On Linux it controls the volume and mute state of configured,
 existing PipeWire sinks and sources through WirePlumber's native mixer API. It can
-also create temporary stereo virtual sinks on Linux. It does not route audio
+also create temporary stereo virtual sinks and explicitly route them to one
+selected stereo playback sink on Linux. It does not route arbitrary applications
 or apply effects. Channel volume and mute state are refreshed automatically,
 including changes made by other applications. Volumes above 100% are displayed
 but cannot be set by the current slider.
@@ -75,10 +76,22 @@ automatically, or immediately when its Refresh button is clicked.
 To create a virtual sink, enter a unique name and click **Create temporary
 sink**. Names must start with an ASCII letter or digit and contain at most 64
 letters, digits, dots, underscores or hyphens. It appears in the mixer and
-other audio applications until Nice Mixer exits. It is not connected to a
-physical output: use an external PipeWire routing tool to connect it. Creating
-a sink can still affect system default-device selection according to the
-session manager's policy; the application does not change the default itself.
+other audio applications until Nice Mixer exits. It starts disconnected.
+Creating a sink can still affect system default-device selection according to
+the session manager's policy; the application does not change the default itself.
+
+For a temporary sink, click **Refresh outputs**, choose an output by name, then
+click **Connect output**. The destination must expose unambiguous stereo FL/FR
+input ports. **Disconnect output** removes only Nice Mixer's own links, and
+closing the application releases its temporary links and sinks.
+If the selected output is replaced before connection, refresh outputs and
+select it again; its session-local identity is not saved.
+
+**Audio warning:** connecting may immediately make audio audible. Keep playback
+levels low and check physical/software feedback paths. Nice Mixer rejects known
+visible graph cycles and monitors its connections, but cannot guarantee that
+feedback or concurrent graph changes will be prevented. It never reconnects
+automatically or changes default routing policy.
 
 The C++ application uses JSON rather than the prototype's TOML configuration.
 Existing TOML settings must currently be copied to the JSON format manually.
@@ -94,7 +107,7 @@ Use the name of an existing sink or source instead of `master_mix`. The regular
 tests use fake backends, plus an isolated PipeWire session when Python 3,
 `dbus-run-session`, `pipewire`, `wireplumber`, `pw-cli`, `pw-dump`, `pw-cat`,
 and `wpctl` are available. The isolated test disables hardware monitoring and
-changes only a temporary virtual sink.
+uses only temporary null sinks, including synthetic stereo sample playback and monitor capture.
 
 ## Architecture and roadmap
 
@@ -111,14 +124,15 @@ of unconfigured devices. The window cannot close while an audio change is
 pending, and closing can wait for an in-progress read to finish. This is not a
 real-time audio engine.
 
-A native, read-only PipeWire graph snapshot and visible-cycle evaluator are
-available as development foundations only; they are not exposed in the UI and
-do not establish that creating a route is safe. Nice Mixer does not yet create
-or manage audio routes. See
+Temporary output routing uses a persistent native PipeWire connection to own
+non-lingering link proxies and observe nodes, ports and links. The visible-cycle
+evaluator is a safeguard, not a proof that all feedback paths are absent.
+Route status checks share the asynchronous round-robin refresh scheduler, so
+detection is not instantaneous. See
 [docs/temporary-output-routing.md](docs/temporary-output-routing.md) for the
-design and unresolved graph-visibility limitation.
+approved scope, limitations and verification.
 
-Next steps include routing, a real-time mixing/effects
+Next steps include arbitrary application routing, a real-time mixing/effects
 engine and Windows and macOS backends. Platform
 capabilities, driver installation, signing, audio clock drift and plug-in
 licensing need separate design and validation.
