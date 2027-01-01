@@ -1,0 +1,17 @@
+{
+  "groups": [
+    {
+      "name": "Mix",
+      "channels": [
+        { "name": "master_mix", "label": "Master" },
+        { "name": "stream_mix", "label": "Stream" }
+      ]
+    },
+    {
+      "name": "Inputs",
+      "channels": [
+        { "name": "mic_sink", "label": "Mic" }
+      ]
+    }
+  ]
+}

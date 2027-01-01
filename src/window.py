@@ -1,17 +1,14 @@
-import sys
-import re
-import subprocess
+import sys, re, subprocess
+from pathlib import Path
+
 import tomllib
+
 import gi
-
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk, Gdk
-
-gi.require_version('Wp', '0.4') 
-from gi.repository import GLib, Wp
+from gi.repository import Gtk, Gdk, GObject
 
 
-class Mixer(Gtk.Application):
+class MainWindow(Gtk.Application):
     config = {}
 
     master_slider = None
@@ -23,28 +20,21 @@ class Mixer(Gtk.Application):
     ## Gtk
     window = None
 
-    ## WirePlumber
-    loop = None
-    core = None
+    ## Backend
+    backend = None
 
     def __init__(self):
         super().__init__(
-            application_id="com.lenskowp.NiceMixer"
+            application_id="com.lenskowp.NiceMixer",
+            version="prototype"
         )
 
-
-    def do_activate(self):        
-        # LOAD WIREPLUMBER API
-        self.load_wireplumber_api()
+    def do_activate(self):
+        # LOAD CONFIG
+        self.apply_config()
 
         # LOAD THEME
-        self.apply_css()
-
-
-        # LOAD CONFIG
-        with open("config.toml", "rb") as f:
-            self.config = tomllib.load(f)
-
+        self.apply_theme(self.config["theme"]["name"])
 
         # CREATE APP WINDOW
         self.window = Gtk.ApplicationWindow(
@@ -101,48 +91,39 @@ class Mixer(Gtk.Application):
         self.window.set_child(box)
         self.window.present()
 
+    def apply_config(self):
+        home_dir = Path.home()
+        path = str(home_dir) + "/.config/nice-mixer/"
+        file_name = "config.toml"
 
-    def load_wireplumber_api(self):
-        Wp.init(Wp.InitFlags.ALL)
+        Path(path).mkdir(parents=True, exist_ok=True)
 
-        loop = GLib.MainLoop()
+        if not Path(path + file_name).is_file():
+            Path(path + file_name).touch()
+            Path(path + file_name).write_text("[theme]\nname = \"default\"")
 
-        core = Wp.Core.new(GLib.MainContext.default(), None)
-        core.connect_data("disconnected", self.on_wireplumber_api_disconnected, None, 0)
+        with open(path + file_name, "rb") as f:
+            self.config = tomllib.load(f)
 
-        if not core.connect():
-            print("Failed to connect to the PipeWire server.")
-            return
-
-        print("Connected to PipeWire via WirePlumber API!")
-
-        omni = Wp.ObjectManager.new()
-
-        omni.add_interest_full(Wp.Node)
-        omni.connect("installed", self.on_omni_installed, loop)
-        
-        core.install_object_manager(omni)
-
-        try:
-            loop.run()
-        except KeyboardInterrupt:
-            print("\nExiting script cleanly...")
-
-
-    def on_wireplumber_api_disconnected(self):
-        print("Disconnected from PipeWire daemon.")
-        sys.exit(1)
-    
-    def on_omni_installed(self, omni, res, loop):
-        print("Global registry features loaded successfully!")
-        registry = omni.get_registry()
-        print(f"Total monitored global objects: {registry.get_n_objects()}")
-
-    def apply_css(self):
-        # 1. Create a CSS Provider
+    def apply_theme(self, theme_name):
         provider = Gtk.CssProvider()
 
-        with open("themes/dark.css", "r") as f:
+        if theme_name == "":
+            theme_name = "default"
+
+        home_dir = Path.home()
+        path = str(home_dir) + "/.config/nice-mixer/themes/"
+        file_name = theme_name + ".css"
+
+        Path(path).mkdir(parents=True, exist_ok=True)
+
+        if not Path(path + file_name).is_file():
+            if theme_name != "default":
+                print(f"Could not find theme {theme_name}, falling back to default")
+                theme_name = "default"
+            Path(path + file_name).touch()
+
+        with open(path + file_name, "r") as f:
             css = f.read()
         
         provider.load_from_data(css)
@@ -231,7 +212,10 @@ class Mixer(Gtk.Application):
         box.append(label)
 
         return box
-        
+
+    def stop(self):
+        pass
+
 class Slider():
     name = ""
     node_name = ""
@@ -349,7 +333,3 @@ class Slider():
 
     def volume_changed(self, slider, node_id):
         volume = slider.get_value() / 100
-
-
-app = Mixer()
-app.run()
