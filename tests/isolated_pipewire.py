@@ -83,6 +83,8 @@ def main():
                            env=env, check=True, timeout=20)
             subprocess.run([sys.argv[1], "isolatedPipeWireWrite"], env=env, check=True, timeout=40)
             subprocess.run([sys.argv[1], "isolatedVirtualSinkLifecycle"], env=env, check=True, timeout=30)
+            subprocess.run([sys.argv[1], "isolatedTemporaryRouting"], env=env, check=True, timeout=45)
+            subprocess.run([sys.argv[1], "isolatedReplacedOutput"], env=env, check=True, timeout=30)
             subprocess.run(
                 ["pw-cli", "create-node", "adapter",
                  '{ factory.name = support.null-audio-sink node.name = nice_mixer_integration_test_sink '

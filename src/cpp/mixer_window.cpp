@@ -2,6 +2,7 @@
 
 #include <QCloseEvent>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFutureWatcher>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -79,7 +80,7 @@ MixerWindow::MixerWindow(const QVector<MixerGroup> &groups, AudioBackend &backen
     createLayout->addWidget(create);
     root->addLayout(createLayout);
     auto *virtualNote = new QLabel(
-        "Temporary sinks are not connected to an output; the system may choose one as its default.");
+        "Temporary sinks start disconnected. Explicit routing may make audio audible and can cause feedback. Check your physical and software signal paths. The system may choose a new sink as its default.");
     virtualNote->setWordWrap(true);
     root->addWidget(virtualNote);
     connect(create, &QPushButton::clicked, this, [this, name, create, virtualChannels, &backend] {
@@ -102,7 +103,7 @@ MixerWindow::MixerWindow(const QVector<MixerGroup> &groups, AudioBackend &backen
             }
             windowStatus_->setText("Created temporary sink; it is not connected to an output.");
             name->clear();
-            addChannel(virtualChannels, {nodeName, nodeName}, backend);
+            addChannel(virtualChannels, {nodeName, nodeName}, backend, true);
         });
         watcher->setFuture(QtConcurrent::run(&backendPool_, [&backend, nodeName] {
             SetVolumeResult result;
@@ -113,7 +114,7 @@ MixerWindow::MixerWindow(const QVector<MixerGroup> &groups, AudioBackend &backen
     automaticRefreshTimer_->start();
 }
 
-void MixerWindow::addChannel(QHBoxLayout *channels, const MixerChannel &channel, AudioBackend &backend)
+void MixerWindow::addChannel(QHBoxLayout *channels, const MixerChannel &channel, AudioBackend &backend, bool temporary)
 {
             auto *layout = new QVBoxLayout;
             auto *slider = new QSlider(Qt::Vertical);
@@ -135,6 +136,7 @@ void MixerWindow::addChannel(QHBoxLayout *channels, const MixerChannel &channel,
             layout->addWidget(mute);
             layout->addWidget(status);
             layout->addWidget(refresh);
+            if (temporary) addRouteControls(layout, channel.name, backend);
             channels->addLayout(layout);
 
             const auto revision = std::make_shared<quint64>(0);
@@ -275,6 +277,144 @@ void MixerWindow::addChannel(QHBoxLayout *channels, const MixerChannel &channel,
                 }));
             });
             refreshVolume();
+}
+
+void MixerWindow::addRouteControls(QVBoxLayout *layout, const QString &source, AudioBackend &backend)
+{
+    auto *destinations = new QComboBox;
+    destinations->setObjectName("routeDestination");
+    destinations->addItem("Select output...");
+    auto *discover = new QPushButton("Refresh outputs");
+    discover->setObjectName("discoverOutputs");
+    auto *connectOutput = new QPushButton("Connect output");
+    connectOutput->setObjectName("connectOutput");
+    auto *disconnectOutput = new QPushButton("Disconnect output");
+    disconnectOutput->setObjectName("disconnectOutput");
+    auto *message = new QLabel("Disconnected");
+    message->setObjectName("routeStatus");
+    message->setWordWrap(true);
+    for (auto *widget : {static_cast<QWidget *>(destinations), static_cast<QWidget *>(discover),
+                         static_cast<QWidget *>(connectOutput), static_cast<QWidget *>(disconnectOutput),
+                         static_cast<QWidget *>(message)}) layout->addWidget(widget);
+
+    struct RouteUi {
+        bool busy = false;
+        bool unknown = false;
+        QString connected;
+    };
+    auto state = std::make_shared<RouteUi>();
+    auto update = [state, destinations, discover, connectOutput, disconnectOutput] {
+        const bool available = !state->busy && !state->unknown && state->connected.isEmpty();
+        destinations->setEnabled(available);
+        discover->setEnabled(available);
+        connectOutput->setEnabled(available && destinations->currentIndex() > 0);
+        disconnectOutput->setEnabled(!state->busy && (state->unknown || !state->connected.isEmpty()));
+    };
+    update();
+    connect(destinations, &QComboBox::currentIndexChanged, this, [update](int) { update(); });
+    struct DiscoveryResult { std::optional<QVector<PlaybackSink>> sinks; QString error; };
+    connect(discover, &QPushButton::clicked, this,
+            [this, source, &backend, state, update, destinations, message] {
+        state->busy = true;
+        ++pendingReads_;
+        update();
+        auto *watcher = new QFutureWatcher<DiscoveryResult>(this);
+        connect(watcher, &QFutureWatcher<DiscoveryResult>::finished, this,
+                [this, watcher, source, state, update, destinations, message] {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            --pendingReads_;
+            destinations->clear();
+            destinations->addItem("Select output...");
+            if (result.sinks) {
+                for (const auto &sink : *result.sinks) {
+                    if (sink.name == source) continue;
+                    destinations->addItem(sink.label + " (" + sink.name + ")", sink.name);
+                    destinations->setItemData(destinations->count() - 1, sink.identity, Qt::UserRole + 1);
+                }
+                message->setText(destinations->count() > 1 ? "Choose an output; connection is manual."
+                                                          : "No other playback sinks found.");
+            } else message->setText(result.error);
+            state->busy = false;
+            update();
+        });
+        watcher->setFuture(QtConcurrent::run(&backendPool_, [&backend] {
+            DiscoveryResult result;
+            result.sinks = backend.playbackSinks(result.error);
+            return result;
+        }));
+    });
+    auto changeRoute = [this, source, &backend, state, update, destinations, message](bool makingConnection) {
+        const PlaybackSink target{destinations->currentData().toString(), {},
+                      destinations->currentData(Qt::UserRole + 1).toString()};
+        if (makingConnection && (target.name.isEmpty() || state->unknown || !state->connected.isEmpty())) return;
+        state->busy = true;
+        ++pendingWrites_;
+        update();
+        message->setText(makingConnection ? "Connecting..." : "Disconnecting...");
+        auto *watcher = new QFutureWatcher<SetVolumeResult>(this);
+        connect(watcher, &QFutureWatcher<SetVolumeResult>::finished, this,
+                [this, watcher, state, update, message, makingConnection, target] {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            --pendingWrites_;
+            state->busy = false;
+            if (result.success) {
+                state->unknown = false;
+                state->connected = makingConnection ? target.name : QString();
+                message->setText(makingConnection ? "Connected to " + target.name : "Disconnected");
+            } else {
+                // Do not claim a failed operation is disconnected without checking.
+                state->unknown = true;
+                message->setText(result.error);
+            }
+            update();
+        });
+        watcher->setFuture(QtConcurrent::run(&backendPool_, [&backend, source, target, makingConnection] {
+            SetVolumeResult result;
+            result.success = makingConnection ? backend.connectOutput(source, target, result.error)
+                                             : backend.disconnectOutput(source, result.error);
+            return result;
+        }));
+    };
+    connect(connectOutput, &QPushButton::clicked, this, [changeRoute] { changeRoute(true); });
+    connect(disconnectOutput, &QPushButton::clicked, this, [changeRoute] { changeRoute(false); });
+
+    // The existing serialized automatic refresh scheduler also checks owned routes;
+    // no graph work occurs on the Qt GUI thread.
+    struct RouteResult { std::optional<QString> destination; QString error; };
+    automaticRefreshers_.append([this, source, &backend, state, update, message] {
+        if (state->busy || (!state->unknown && state->connected.isEmpty())) return false;
+        state->busy = true;
+        ++pendingReads_;
+        update();
+        auto *watcher = new QFutureWatcher<RouteResult>(this);
+        connect(watcher, &QFutureWatcher<RouteResult>::finished, this,
+                [this, watcher, state, update, message] {
+            const auto result = watcher->result();
+            watcher->deleteLater();
+            --pendingReads_;
+            state->busy = false;
+            if (!result.destination) {
+                state->unknown = true;
+                message->setText(result.error);
+            } else {
+                const bool lost = !state->connected.isEmpty() && result.destination->isEmpty();
+                state->unknown = false;
+                state->connected = *result.destination;
+                if (lost) message->setText("Route lost; disconnected.");
+                else if (!state->connected.isEmpty()) message->setText("Connected to " + state->connected);
+                // Retain the last error until the next explicit operation.
+            }
+            update();
+        });
+        watcher->setFuture(QtConcurrent::run(&backendPool_, [&backend, source] {
+            RouteResult result;
+            result.destination = backend.outputRoute(source, result.error);
+            return result;
+        }));
+        return true;
+    });
 }
 
 MixerWindow::~MixerWindow()

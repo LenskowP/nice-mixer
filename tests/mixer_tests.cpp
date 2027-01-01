@@ -6,6 +6,7 @@
 
 #include <QFile>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -16,6 +17,8 @@
 #include <QSemaphore>
 #include <QSlider>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
+#include <QtEndian>
 #include <QTimer>
 #include <QtTest>
 #include <atomic>
@@ -40,6 +43,7 @@ private slots:
     void pendingWritePreventsClose();
     void pendingMutePreventsClose();
     void createVirtualSinkUi();
+    void temporaryOutputUi();
 #ifdef Q_OS_LINUX
     void invalidVolumes();
     void livePipeWireRead();
@@ -49,6 +53,8 @@ private slots:
     void isolatedRoutingGraphSnapshot();
     void isolatedDuplicateNodes();
     void isolatedVirtualSinkLifecycle();
+    void isolatedTemporaryRouting();
+    void isolatedReplacedOutput();
 #endif
 };
 
@@ -514,6 +520,80 @@ void MixerTests::createVirtualSinkUi()
     QVERIFY(name->text().isEmpty());
 }
 
+void MixerTests::temporaryOutputUi()
+{
+    struct FakeBackend : AudioBackend {
+        std::atomic_int connects{0}, disconnects{0};
+        std::atomic_bool replaced{false};
+        QString destination;
+        std::optional<ChannelState> state(const QString &, QString &) override { return ChannelState{0.5, false}; }
+        bool setVolume(const QString &, double, QString &) override { return true; }
+        bool setMuted(const QString &, bool, QString &) override { return true; }
+        bool createVirtualSink(const QString &, QString &) override { return true; }
+        std::optional<QVector<PlaybackSink>> playbackSinks(QString &) override {
+            return QVector<PlaybackSink>{{"bus", "Bus", "source-id"},
+                                         {"output", "Output", replaced ? "replacement-id" : "output-id"}};
+        }
+        bool connectOutput(const QString &source, const PlaybackSink &target, QString &error) override {
+            ++connects;
+            if (source != "bus" || target.name != "output" ||
+                target.identity != (replaced ? "replacement-id" : "output-id")) {
+                error = "Bad target";
+                return false;
+            }
+            destination = target.name;
+            return true;
+        }
+        bool disconnectOutput(const QString &, QString &) override {
+            ++disconnects;
+            destination.clear();
+            return true;
+        }
+        std::optional<QString> outputRoute(const QString &, QString &) override { return destination; }
+    } backend;
+    MixerWindow window({{"Existing", {{"existing", "Existing"}}}}, backend);
+    QVERIFY(!window.findChild<QComboBox *>("routeDestination"));
+    window.findChild<QLineEdit *>("virtualSinkName")->setText("bus");
+    window.findChild<QPushButton *>("createVirtualSink")->click();
+    QTRY_VERIFY(window.findChild<QComboBox *>("routeDestination"));
+    auto *combo = window.findChild<QComboBox *>("routeDestination");
+    auto *discover = window.findChild<QPushButton *>("discoverOutputs");
+    auto *connectButton = window.findChild<QPushButton *>("connectOutput");
+    auto *disconnectButton = window.findChild<QPushButton *>("disconnectOutput");
+    auto *status = window.findChild<QLabel *>("routeStatus");
+    QVERIFY(!connectButton->isEnabled());
+    discover->click();
+    QTRY_COMPARE(combo->count(), 2);
+    QCOMPARE(combo->currentIndex(), 0);
+    QCOMPARE(backend.connects.load(), 0);
+    combo->setCurrentIndex(1);
+    QVERIFY(connectButton->isEnabled());
+    connectButton->click();
+    QTRY_COMPARE(status->text(), "Connected to output");
+    QCOMPARE(backend.connects.load(), 1);
+    QVERIFY(!connectButton->isEnabled());
+    QVERIFY(disconnectButton->isEnabled());
+    disconnectButton->click();
+    QTRY_COMPARE(status->text(), "Disconnected");
+    QCOMPARE(backend.disconnects.load(), 1);
+    backend.replaced = true;
+    connectButton->click();
+    QTRY_COMPARE(status->text(), "Bad target");
+    QCOMPARE(backend.connects.load(), 2);
+    QVERIFY(!connectButton->isEnabled());
+    QVERIFY(disconnectButton->isEnabled());
+    disconnectButton->click();
+    QTRY_COMPARE(status->text(), "Disconnected");
+    discover->click();
+    QTRY_VERIFY(discover->isEnabled());
+    QTRY_COMPARE(combo->count(), 2);
+    QCOMPARE(combo->currentIndex(), 0);
+    combo->setCurrentIndex(1);
+    connectButton->click();
+    QTRY_COMPARE(status->text(), "Connected to output");
+    QCOMPARE(backend.connects.load(), 3);
+}
+
 #ifdef Q_OS_LINUX
 void MixerTests::invalidVolumes()
 {
@@ -644,6 +724,10 @@ void MixerTests::isolatedDuplicateNodes()
     QVERIFY2(error.contains("More than one"), qPrintable(error));
     QVERIFY(!backend.setMuted("nice_mixer_integration_test_sink", true, error));
     QVERIFY2(error.contains("More than one"), qPrintable(error));
+    QVERIFY2(backend.createVirtualSink("nice_mixer_duplicate_route_source", error), qPrintable(error));
+    QVERIFY(!backend.connectOutput("nice_mixer_duplicate_route_source",
+                                   {"nice_mixer_integration_test_sink", {}, "identity"}, error));
+    QVERIFY2(error.contains("Ambiguous"), qPrintable(error));
 }
 
 void MixerTests::isolatedVirtualSinkLifecycle()
@@ -722,6 +806,243 @@ void MixerTests::isolatedVirtualSinkLifecycle()
     std::optional<QJsonObject> node;
     QTRY_VERIFY_WITH_TIMEOUT((node = findNode()).has_value() && node->isEmpty(), 5000);
 }
+void MixerTests::isolatedTemporaryRouting()
+{
+    if (qEnvironmentVariable("NICE_MIXER_ISOLATED_TEST") != "1") {
+        QSKIP("Run via the isolated PipeWire test harness.");
+    }
+    const QString source = "nice_mixer_route_source";
+    const QString target = "nice_mixer_integration_test_sink";
+    const QString second = "nice_mixer_route_second";
+    auto dump = [] {
+        QProcess process;
+        process.start("pw-dump", {});
+        if (!process.waitForFinished(5000) || process.exitCode() != 0) return QJsonArray{};
+        return QJsonDocument::fromJson(process.readAllStandardOutput()).array();
+    };
+    auto findNode = [&](const QString &name) -> int {
+        for (const auto &entry : dump()) {
+            const auto object = entry.toObject();
+            if (object.value("info").toObject().value("props").toObject()
+                    .value("node.name").toString() == name) return object.value("id").toInt(-1);
+        }
+        return -1;
+    };
+    auto linksBetween = [&](int from, int to) {
+        QVector<int> ids;
+        for (const auto &entry : dump()) {
+            const auto object = entry.toObject();
+            if (object.value("type").toString() != "PipeWire:Interface:Link") continue;
+            const auto props = object.value("info").toObject().value("props").toObject();
+            if (props.value("link.output.node").toInt(-1) == from &&
+                props.value("link.input.node").toInt(-1) == to)
+                ids.append(object.value("id").toInt(-1));
+        }
+        return ids;
+    };
+    auto monitorReady = [&](int id) {
+        int count = 0;
+        for (const auto &entry : dump()) {
+            const auto props = entry.toObject().value("info").toObject().value("props").toObject();
+            if (props.value("node.id").toInt(-1) == id &&
+                props.value("port.direction").toString() == "out" &&
+                props.value("port.monitor").toBool()) ++count;
+        }
+        return count == 2;
+    };
+    int sourceId = -1, targetId = findNode(target), secondId = -1;
+    QVERIFY(targetId >= 0);
+    {
+        PipeWireBackend backend;
+        QString error;
+        QVERIFY2(backend.createVirtualSink(source, error), qPrintable(error));
+        QVERIFY2(backend.createVirtualSink(second, error), qPrintable(error));
+        QTRY_VERIFY_WITH_TIMEOUT((sourceId = findNode(source)) >= 0 && monitorReady(sourceId), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT((secondId = findNode(second)) >= 0 && monitorReady(secondId), 5000);
+        auto sinks = backend.playbackSinks(error);
+        QVERIFY2(sinks.has_value(), qPrintable(error));
+        QVERIFY(std::any_of(sinks->begin(), sinks->end(), [&](const auto &sink) { return sink.name == target; }));
+        auto selection = [&](const QString &name) {
+            const auto found = std::find_if(sinks->begin(), sinks->end(), [&](const auto &sink) {
+                return sink.name == name;
+            });
+            return found == sinks->end() ? PlaybackSink{} : *found;
+        };
+        const auto sourceSelection = selection(source), targetSelection = selection(target),
+                   secondSelection = selection(second);
+        QVERIFY(!sourceSelection.identity.isEmpty());
+        QVERIFY(!targetSelection.identity.isEmpty());
+        QVERIFY(!secondSelection.identity.isEmpty());
+        QVERIFY(!backend.connectOutput(target, sourceSelection, error)); // foreign source
+        QVERIFY(!backend.connectOutput(source, sourceSelection, error)); // self-cycle
+        QVERIFY(!backend.connectOutput(source, {"missing", {}, "identity"}, error));
+        QVERIFY(!backend.connectOutput(source, {target, {}, {}}, error));
+        QVERIFY2(backend.connectOutput(source, targetSelection, error), qPrintable(error));
+        QCOMPARE(backend.outputRoute(source, error).value_or("unknown"), target);
+        QTRY_COMPARE_WITH_TIMEOUT(linksBetween(sourceId, targetId).size(), 2, 5000);
+        // Verify actual stereo samples, not merely registry links. Both endpoints
+        // are private null sinks and the input is a synthetic electrical test signal.
+        QTemporaryFile signal;
+        QVERIFY(signal.open());
+        QByteArray frames;
+        frames.resize(48000 * 3 * 4);
+        for (int i = 0; i < 48000 * 3; ++i) {
+            const int polarity = (i / 24) % 2 ? 1 : -1;
+            qToLittleEndian<qint16>(polarity * 10000,
+                reinterpret_cast<uchar *>(frames.data() + i * 4));
+            qToLittleEndian<qint16>(polarity * 2000,
+                reinterpret_cast<uchar *>(frames.data() + i * 4 + 2));
+        }
+        QCOMPARE(signal.write(frames), frames.size());
+        QVERIFY(signal.flush());
+        signal.close();
+        QProcess capture;
+        capture.start("pw-cat", {"--record", "--raw", "--rate", "48000", "--channels", "2",
+                                  "--format", "s16", "--target", target,
+                                  "--properties", "{ stream.capture.sink = true }", "-"});
+        QVERIFY(capture.waitForStarted(5000));
+        QVERIFY(capture.waitForReadyRead(5000)); // monitor capture is delivering data
+        capture.readAllStandardOutput();
+        QProcess playback;
+        playback.setStandardInputFile(signal.fileName());
+        playback.start("pw-cat", {"--playback", "--raw", "--rate", "48000", "--channels", "2",
+                                   "--format", "s16", "--target", source, "-"});
+        QVERIFY(playback.waitForStarted(5000));
+        QByteArray samples;
+        int leftPeak = 0, rightPeak = 0;
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < 5000 && (leftPeak < 500 || rightPeak < 100)) {
+            capture.waitForReadyRead(200);
+            samples.append(capture.readAllStandardOutput());
+            int pos = 0;
+            for (; pos + 3 < samples.size(); pos += 4) {
+                const auto *data = reinterpret_cast<const uchar *>(samples.constData() + pos);
+                leftPeak = std::max(leftPeak, std::abs(int(qFromLittleEndian<qint16>(data))));
+                rightPeak = std::max(rightPeak, std::abs(int(qFromLittleEndian<qint16>(data + 2))));
+            }
+            samples.remove(0, pos);
+        }
+        playback.terminate();
+        if (!playback.waitForFinished(2000)) { playback.kill(); playback.waitForFinished(2000); }
+        capture.terminate();
+        if (!capture.waitForFinished(2000)) { capture.kill(); capture.waitForFinished(2000); }
+        QVERIFY2(leftPeak > 500 && rightPeak > 100 && leftPeak > rightPeak * 3,
+                 qPrintable(QString("Captured stereo peaks L=%1 R=%2").arg(leftPeak).arg(rightPeak)));
+
+        QVERIFY(!backend.connectOutput(source, secondSelection, error)); // one destination
+        QVERIFY2(backend.disconnectOutput(source, error), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(linksBetween(sourceId, targetId).size(), 0, 5000);
+        QCOMPARE(backend.outputRoute(source, error).value_or("unknown"), QString());
+        QVERIFY2(backend.connectOutput(source, secondSelection, error), qPrintable(error));
+        QVERIFY(!backend.connectOutput(second, sourceSelection, error)); // visible return path
+        QVERIFY2(error.contains("feedback"), qPrintable(error));
+        auto ids = linksBetween(sourceId, secondId);
+        QCOMPARE(ids.size(), 2);
+        QProcess remove;
+        remove.start("pw-cli", {"destroy", QString::number(ids[0])});
+        QVERIFY(remove.waitForFinished(5000));
+        QCOMPARE(remove.exitCode(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(linksBetween(sourceId, secondId).size(), 1, 5000);
+        QVERIFY(!backend.outputRoute(source, error).has_value());
+        QVERIFY2(error.contains("lost"), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(linksBetween(sourceId, secondId).size(), 0, 5000);
+        QVERIFY2(backend.connectOutput(source, secondSelection, error), qPrintable(error));
+        QProcess removeTarget;
+        removeTarget.start("pw-cli", {"destroy", QString::number(secondId)});
+        QVERIFY(removeTarget.waitForFinished(5000));
+        QCOMPARE(removeTarget.exitCode(), 0);
+        QTRY_COMPARE_WITH_TIMEOUT(findNode(second), -1, 5000);
+        QVERIFY(!backend.outputRoute(source, error).has_value());
+        QVERIFY2(error.contains("disappeared"), qPrintable(error));
+        QTRY_COMPARE_WITH_TIMEOUT(linksBetween(sourceId, secondId).size(), 0, 5000);
+        QVERIFY2(backend.connectOutput(source, targetSelection, error), qPrintable(error));
+    }
+    QTRY_VERIFY_WITH_TIMEOUT(findNode(source) == -1 && findNode(second) == -1, 5000);
+    QCOMPARE(linksBetween(sourceId, targetId).size(), 0);
+    QCOMPARE(findNode(target), targetId);
+}
+
+void MixerTests::isolatedReplacedOutput()
+{
+    if (qEnvironmentVariable("NICE_MIXER_ISOLATED_TEST") != "1") {
+        QSKIP("Run via the isolated PipeWire test harness.");
+    }
+    const QString source = "nice_mixer_replacement_source";
+    const QString target = "nice_mixer_replacement_target";
+    auto dump = [] {
+        QProcess process;
+        process.start("pw-dump", {});
+        if (!process.waitForFinished(5000) || process.exitCode() != 0) return QJsonArray{};
+        return QJsonDocument::fromJson(process.readAllStandardOutput()).array();
+    };
+    auto findTarget = [&] {
+        for (const auto &entry : dump()) {
+            const auto object = entry.toObject();
+            const auto props = object.value("info").toObject().value("props").toObject();
+            if (props.value("node.name").toString() == target) return object;
+        }
+        return QJsonObject{};
+    };
+    auto inputPorts = [&](int id) {
+        int count = 0;
+        for (const auto &entry : dump()) {
+            const auto props = entry.toObject().value("info").toObject().value("props").toObject();
+            if (props.value("node.id").toInt(-1) == id &&
+                props.value("port.direction").toString() == "in") ++count;
+        }
+        return count;
+    };
+    PipeWireBackend backend;
+    QString error;
+    QVERIFY2(backend.createVirtualSink(source, error), qPrintable(error));
+    QVERIFY2(backend.createVirtualSink(target, error), qPrintable(error));
+    QJsonObject original;
+    QTRY_VERIFY_WITH_TIMEOUT(!(original = findTarget()).isEmpty(), 5000);
+    const auto selected = backend.playbackSinks(error);
+    QVERIFY2(selected.has_value(), qPrintable(error));
+    const auto selectedTarget = std::find_if(selected->begin(), selected->end(), [&](const auto &sink) {
+        return sink.name == target;
+    });
+    QVERIFY(selectedTarget != selected->end());
+    const auto originalSelection = *selectedTarget;
+    QVERIFY(!originalSelection.identity.isEmpty());
+    QProcess remove;
+    remove.start("pw-cli", {"destroy", QString::number(original.value("id").toInt(-1))});
+    QVERIFY(remove.waitForFinished(5000));
+    QCOMPARE(remove.exitCode(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(findTarget().isEmpty(), 5000);
+    QProcess replacement;
+    replacement.start("pw-cli", {"create-node", "adapter",
+        "{ factory.name = support.null-audio-sink node.name = " + target +
+        " media.class = Audio/Sink object.linger = true audio.position = [ FL FR ] }"});
+    QVERIFY(replacement.waitForFinished(5000));
+    QCOMPARE(replacement.exitCode(), 0);
+    QJsonObject current;
+    QTRY_VERIFY_WITH_TIMEOUT(!(current = findTarget()).isEmpty() &&
+                             inputPorts(current.value("id").toInt(-1)) == 2, 5000);
+    QVERIFY(current.value("info").toObject().value("props").toObject().value("object.serial") !=
+            original.value("info").toObject().value("props").toObject().value("object.serial"));
+    QVERIFY2(!backend.connectOutput(source, originalSelection, error),
+             "A replacement output was connected without being selected.");
+    QVERIFY2(error.contains("changed"), qPrintable(error));
+    for (const auto &entry : dump()) {
+        const auto object = entry.toObject();
+        const auto props = object.value("info").toObject().value("props").toObject();
+        if (object.value("type").toString() == "PipeWire:Interface:Link")
+            QVERIFY(props.value("link.input.node").toInt(-1) != current.value("id").toInt(-1));
+    }
+    const auto refreshed = backend.playbackSinks(error);
+    QVERIFY2(refreshed.has_value(), qPrintable(error));
+    const auto newTarget = std::find_if(refreshed->begin(), refreshed->end(), [&](const auto &sink) {
+        return sink.name == target;
+    });
+    QVERIFY(newTarget != refreshed->end());
+    QVERIFY(newTarget->identity != originalSelection.identity);
+    QVERIFY2(backend.connectOutput(source, *newTarget, error), qPrintable(error));
+    QVERIFY2(backend.disconnectOutput(source, error), qPrintable(error));
+}
+
 #endif
 
 QTEST_MAIN(MixerTests)
